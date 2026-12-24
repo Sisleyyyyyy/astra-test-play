@@ -2139,6 +2139,198 @@ async def tournament_response(table_id=None, tournament_id=None):
     return merge_tournament_response(resolved_tournament_id, table_state, lobby)
 
 
+ADJARABET_LOBBY_JS = r"""(async () => {
+ const w=window.__adjWs;
+ if(!w||w.readyState!==1) return {ok:false,error:'Lobby socket is not connected'};
+ if(!window.__adjLobbyRecv){
+   window.__adjLobbyRecv=[];
+   const old=w.onmessage;
+   w.onmessage=(ev)=>{
+     try{
+       const d=JSON.parse(ev.data);
+       if(d&&d.t==='TournamentsList'){
+         window.__adjLobbyRecv.push(d);
+         if(window.__adjLobbyRecv.length>20) window.__adjLobbyRecv.shift();
+       }
+     }catch(e){}
+     if(old) old(ev);
+   };
+ }
+ window.__adjLobbyRecv.length=0;
+ const id=Date.now()%1000000000;
+ w.send(JSON.stringify({t:'GetTournamentsList',tournamentType:-1,id:id}));
+ const deadline=Date.now()+6000;
+ while(Date.now()<deadline){
+   // the server correlates responses by srcMsgId, not by echoing the id
+   const hit=window.__adjLobbyRecv.find(f=>f.srcMsgId===id);
+   if(hit) return {ok:true,tournaments:hit.tournaments||[]};
+   await new Promise(r=>setTimeout(r,120));
+ }
+ return {ok:false,error:'Tournament lobby list timed out'};
+})()"""
+
+
+async def _cdp_evaluate_async(expression, target_id, timeout=15.0):
+    """Runtime.evaluate with awaitPromise on one ad-hoc CDP connection."""
+    target = table_target(target_id)
+    try:
+        async with websockets.connect(target['webSocketDebuggerUrl'], max_size=20_000_000, open_timeout=5) as ws:
+            await ws.send(json.dumps({'id': 1, 'method': 'Runtime.evaluate',
+                'params': {'expression': expression, 'returnByValue': True, 'awaitPromise': True}}))
+            while True:
+                message = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+                if message.get('id') == 1:
+                    if 'error' in message:
+                        raise ApiError(502, str(message['error']))
+                    result = message.get('result', {})
+                    if result.get('exceptionDetails'):
+                        raise ApiError(502, result['exceptionDetails'].get('text', 'CDP evaluation failed'))
+                    return result.get('result', {}).get('value')
+    except ApiError:
+        raise
+    except Exception as exc:
+        raise ApiError(502, f'CDP request failed: {exc}')
+
+
+async def _adjarabet_lobby_target():
+    """An Adjarabet app tab sitting on the lobby screens without a table open.
+
+    Tabs running a live game session are never touched (opening the lobby
+    there would drop the session). A tab without the tap is armed first —
+    arming reloads it, which is safe precisely because it has no session.
+    When every app tab runs a table, a fresh lobby tab is opened in that
+    Chrome; the lobby screens do not need a game session.
+    """
+    candidates = [t for t in cdp_target_lists()
+                  if t.get('type') == 'page' and ADJARABET_MARKER in t.get('url', '')]
+    if not candidates:
+        raise ApiError(404, 'Poker lobby page is not open')
+    idle = []
+    for target in candidates:
+        try:
+            mode = await cdp_evaluate(
+                "((window.__adjLive||{}).game ? 'table' : (window.__adjLive ? 'lobby' : 'bare'))",
+                target['id'])
+        except ApiError:
+            continue
+        if mode == 'lobby':
+            return target
+        if mode == 'bare':
+            idle.append(target)
+    if idle:
+        target = idle[0]
+    else:
+        target = await _open_adjarabet_lobby_tab(candidates)
+        if target is None:
+            raise ApiError(409, 'Every poker lobby tab has an open table session')
+    last_armed = ADJARABET_ARMED.get(target['id'], 0.0)
+    if time.monotonic() - last_armed > 30:
+        ADJARABET_ARMED[target['id']] = time.monotonic()
+        try:
+            await _adjarabet_arm_tap(target['id'])
+        except ApiError:
+            pass
+    return target
+
+
+def _adjarabet_lobby_url(candidates):
+    """Lobby-tab URL derived from an open app tab: same origin, no tableId.
+
+    Keeps the site name out of the source the same way the lobby origin
+    filter does.
+    """
+    for target in candidates:
+        parts = urllib.parse.urlsplit(target.get('url') or '')
+        if not parts.netloc:
+            continue
+        query = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query)
+                 if key != 'tableId']
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc,
+                                        parts.path or '/d/',
+                                        urllib.parse.urlencode(query), ''))
+    return None
+
+
+def _browser_websocket_url(endpoint_netloc):
+    """Browser-level WebSocket URL for Target.createTarget (/json/version)."""
+
+    def _fetch():
+        with urllib.request.urlopen(f'http://{endpoint_netloc}/json/version', timeout=5) as response:
+            return json.loads(response.read().decode('utf-8')).get('webSocketDebuggerUrl')
+
+    return asyncio.to_thread(_fetch)
+
+
+async def _open_adjarabet_lobby_tab(candidates, attempts=20, delay=0.5):
+    """Open a dedicated lobby tab (CDP Target.createTarget) and wait for it."""
+    url = _adjarabet_lobby_url(candidates)
+    if not url:
+        return None
+    endpoint = urllib.parse.urlsplit(candidates[0]['webSocketDebuggerUrl'])
+    browser_ws = await _browser_websocket_url(endpoint.netloc)
+
+    async def _open():
+        async with websockets.connect(browser_ws, max_size=20_000_000, open_timeout=5) as ws:
+            await ws.send(json.dumps({'id': 1, 'method': 'Target.createTarget',
+                                      'params': {'url': url}}))
+            while True:
+                message = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+                if message.get('id') == 1:
+                    return (message.get('result') or {}).get('targetId')
+
+    try:
+        new_id = await _open()
+    except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException):
+        return None
+    if not new_id:
+        return None
+    for _ in range(attempts):
+        await asyncio.sleep(delay)
+        try:
+            mode = await cdp_evaluate(
+                "((window.__adjLive||{}).game ? 'table' : (window.__adjLive ? 'lobby' : 'bare'))",
+                new_id)
+        except ApiError:
+            continue
+        if mode in ('lobby', 'bare'):
+            return {'id': new_id}
+    return None
+
+
+async def lobby_response():
+    """Full tournament lobby list from the second site's lobby tab.
+
+    The app answers GetTournamentsList with every lobby-row field up to the
+    players-left counts; deeper per-tournament detail (payouts, rebuy offer)
+    stays on GET /v1/tournament. Money is play chips.
+    """
+    target = await _adjarabet_lobby_target()
+    payload = await _cdp_evaluate_async(ADJARABET_LOBBY_JS, target['id'])
+    if not payload or not payload.get('ok'):
+        raise ApiError(409, (payload or {}).get('error', 'Poker lobby is not ready'))
+    entries = adjarabet_state.lobby_entries(payload.get('tournaments') or [])
+    for entry in entries:
+        # Exported names must never carry a currency token: '8 000 Gel GTD'
+        # exports as '8 000 chips GTD'.
+        if entry.get('name'):
+            entry['name'] = play_chip_name(entry['name'])
+    return {
+        'amountUnit': 'PLAY',
+        'tournamentCount': len(entries),
+        'tournaments': entries,
+    }
+
+
+def anonymize_lobby(response):
+    """Anonymized lobby projection: real MTT names never leave the VM."""
+    cleaned = dict(response)
+    cleaned['tournaments'] = [
+        {key: value for key, value in entry.items() if key != 'name'}
+        for entry in response.get('tournaments') or []
+    ]
+    return cleaned
+
+
 async def list_tables(anonymized=False):
     tables = []
     for target in table_targets():
@@ -2195,10 +2387,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/health':
                 return self.send_json(200, {'status': 'ok'})
             if path not in ('/v1/table/state', '/v1/tables', '/v1/table/hands',
-                            '/v1/table/history', '/v1/table/history/hand', '/v1/tournament'):
+                            '/v1/table/history', '/v1/table/history/hand', '/v1/tournament',
+                            '/v1/lobby'):
                 return self.send_json(404, {'error': 'Not found'})
             if not self.authorized():
                 return self.send_json(401, {'error': 'Missing or invalid X-API-Key'})
+            if path == '/v1/lobby':
+                result = asyncio.run(lobby_response())
+                return self.send_json(200, anonymize_lobby(result) if anonymized else result)
             if path == '/v1/tables':
                 return self.send_json(200, asyncio.run(list_tables(anonymized=anonymized)))
             if path == '/v1/tournament':

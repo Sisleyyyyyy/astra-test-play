@@ -360,6 +360,60 @@ def tournament_payload(table_state):
     return {key: value for key, value in response.items() if value is not None}
 
 
+# TournamentInfoData wire field map (decoded from the EvenBet client DTO chunk):
+# short keys -> meaning. The lobby list response (TournamentsList) carries its
+# items in this shape, exactly like LobbyTournamentInfo under 'info'.
+TOURNAMENT_INFO_FIELDS = {
+    'i': 'id', 'n': 'name', 'tt': 'tournamentType', 'sd': 'startDate',
+    'rd': 'registrationDate', 'lrtl': 'lateRegistrationTimeLimit',
+    'st': 'seatingTime', 's': 'state', 'b': 'buyIn', 'e': 'entryFee',
+    'na': 'numberPlayersActive', 'mx': 'maxPlayers', 'mn': 'minPlayers',
+    'np': 'numberPlayers', 'g': 'gameType', 'm': 'moneyType', 'p': 'potType',
+    'tm': 'baseTimeout', 'f': 'flags', 'f2': 'flags2', 'gp': 'guaranteedPrize',
+    'ts': 'tableSize', 'uc': 'useCoupons', 'tp': 'prizeDistribution',
+    'chs': 'changedState', 'npre': 'numPlayersReEntry',
+    'npzp': 'numPrizePlaces', 'rds': 'resumeDate', 'nup': 'numUniquePlayers',
+    'efm': 'entryFeeMoneyType', 'dpm': 'destPrizeMoneyType',
+}
+
+
+def lobby_entries(tournaments_raw):
+    """Map wire TournamentInfoData items onto lobby-list API entries.
+
+    Only the lobby-row fields up to the players-left counts are exported —
+    no payout ladders, no rebuy detail. Money values stay raw play-chip
+    numbers (the envelope labels them amountUnit PLAY); dates pass through
+    as the client supplies them.
+    """
+    entries = []
+    for item in tournaments_raw or []:
+        if not isinstance(item, dict):
+            continue
+        mapped = {name: item[key] for key, name in TOURNAMENT_INFO_FIELDS.items()
+                  if key in item}
+        entry = {
+            'tournamentId': mapped.get('id'),
+            'name': mapped.get('name'),
+            'state': mapped.get('state'),
+            'tournamentType': mapped.get('tournamentType'),
+            'gameType': mapped.get('gameType'),
+            'startDate': mapped.get('startDate'),
+            'registrationDate': mapped.get('registrationDate'),
+            'lateRegistrationTimeLimit': mapped.get('lateRegistrationTimeLimit'),
+            'buyIn': {'amount': mapped.get('buyIn'), 'entryFee': mapped.get('entryFee')},
+            'minPlayers': mapped.get('minPlayers'),
+            'maxPlayers': mapped.get('maxPlayers'),
+            'totalEntries': mapped.get('numberPlayers'),
+            'playersActive': mapped.get('numberPlayersActive'),
+            'guaranteedPrize': mapped.get('guaranteedPrize'),
+            'tableSize': mapped.get('tableSize'),
+        }
+        entry = {key: value for key, value in entry.items() if value is not None}
+        if entry.get('tournamentId') is not None:
+            entries.append(entry)
+    return entries
+
+
 def funds_for(command, state):
     """Amount in tetri for a validated solver command (PlayEx 'funds')."""
     action = command['action']

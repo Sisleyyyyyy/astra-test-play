@@ -206,6 +206,20 @@ curl -s -H "X-API-Key: $(cat /home/linuxuser/.hermes/poker-api-token.txt)" \
 - `sources` reports which data sources contributed: `table`, `lobby` (selected/listed tournament entry) and `lobbyDetail` (prize/payout detail; present when the lobby has the tournament's detail panel loaded). If the detail panel is not loaded, the endpoint selects the tournament in the lobby itself and re-reads, so `payouts` normally arrive without manual steps; with the lobby closed, the endpoint still serves the table-side fields.
 - Full-tournament standings (every remaining player's chips) are not exposed yet: the in-table tournament-info window (`tournament.jsp`) currently fails its lobby login, so only the solver's table seats carry stacks.
 
+## Full tournament lobby list
+
+`GET /v1/lobby` lists every tournament currently in the lobby, with each entry carrying the lobby-row fields up to the players-left counts and nothing deeper (payouts and rebuy detail stay on `GET /v1/tournament`):
+
+```bash
+curl -s -H "X-API-Key: $(cat /home/linuxuser/.hermes/poker-api-token.txt)" \
+  "http://192.168.15.10:8765/v1/lobby"
+```
+
+- The list is read from the lobby screens of the second site's client, which can be open in a separate Chrome tab without a game session. The endpoint prefers an already-open idle lobby tab; if every app tab is running a table session, it opens a dedicated lobby tab itself and never touches the in-game tabs (a lobby view does not need a login session).
+- Each entry: `tournamentId`, `name`, `state`, `tournamentType`, `gameType`, `startDate`, `registrationDate`, `lateRegistrationTimeLimit`, `buyIn` (`amount`, `entryFee`), `minPlayers`, `maxPlayers`, `totalEntries`, `playersActive` (players left in running events), `guaranteedPrize`, `tableSize`.
+- Money is play chips (`amountUnit: "PLAY"`); names carry no currency label. In anonymized mode real tournament names are stripped — entries stay identified by `tournamentId` only.
+- An empty list (`tournamentCount: 0`) is a valid answer: it means no tournaments are currently listed in the lobby.
+
 ## Read-only hand history feed
 
 Three read-only endpoints expose a sequenced, per-table event and completed-hand feed for solver review. The recorder runs in the background, re-reading each open table's state about twice per second and diffing consecutive snapshots. It never clicks, never changes seats, and never restarts the service, and it records only public information: blind posts, betting actions, board streets, showdown reveals the table itself turned open, pot awards and the derived rake. Opponent hole cards that were not shown are never included.

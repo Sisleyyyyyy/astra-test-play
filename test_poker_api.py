@@ -1107,6 +1107,57 @@ class AdjarabetAdapterTests(unittest.TestCase):
             adjarabet_state.build_state({'game': None}, 'T')
 
 
+class AdjarabetLobbyListTests(unittest.TestCase):
+    SAMPLE = [
+        {'i': 1331601, 'n': '12,000 chips GTD Turbo', 'tt': 1, 's': 1,
+         'sd': '2026-12-25 19:00:00', 'rd': '2026-12-25 18:00:00', 'lrtl': 3600,
+         'b': 550, 'e': 50, 'mn': 2, 'mx': 10000, 'np': 87, 'na': 84,
+         'g': 1, 'm': 1, 'p': 1, 'gp': 12000000, 'ts': 9},
+        'garbage', {'n': 'no id item'},
+    ]
+
+    def test_lobby_entries_decode_wire_fields(self):
+        entries = adjarabet_state.lobby_entries(self.SAMPLE)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry['tournamentId'], 1331601)
+        self.assertEqual(entry['name'], '12,000 chips GTD Turbo')
+        self.assertEqual(entry['buyIn'], {'amount': 550, 'entryFee': 50})
+        self.assertEqual(entry['totalEntries'], 87)
+        self.assertEqual(entry['playersActive'], 84)
+        self.assertEqual(entry['guaranteedPrize'], 12000000)
+        self.assertEqual(entry['startDate'], '2026-12-25 19:00:00')
+
+    def test_lobby_entries_stop_at_players_left(self):
+        entries = adjarabet_state.lobby_entries(self.SAMPLE)
+        self.assertNotIn('payouts', entries[0])
+        self.assertNotIn('rebuy', entries[0])
+        self.assertNotIn('tableSeats', entries[0])
+        self.assertEqual(
+            sorted(entries[0].keys()),
+            sorted(['tournamentId', 'name', 'state', 'tournamentType', 'gameType',
+                    'startDate', 'registrationDate', 'lateRegistrationTimeLimit',
+                    'buyIn', 'minPlayers', 'maxPlayers', 'totalEntries',
+                    'playersActive', 'guaranteedPrize', 'tableSize']))
+
+    def test_empty_and_malformed_lists(self):
+        self.assertEqual(adjarabet_state.lobby_entries([]), [])
+        self.assertEqual(adjarabet_state.lobby_entries(None), [])
+
+    def test_anonymize_lobby_strips_real_mtt_names(self):
+        response = {
+            'amountUnit': 'PLAY', 'tournamentCount': 1,
+            'tournaments': adjarabet_state.lobby_entries(self.SAMPLE),
+        }
+        clean = poker_api.anonymize_lobby(response)
+        self.assertNotIn('name', clean['tournaments'][0])
+        self.assertEqual(clean['tournamentCount'], 1)
+        self.assertEqual(clean['tournaments'][0]['tournamentId'], 1331601)
+        self.assertEqual(clean['tournaments'][0]['totalEntries'], 87)
+        # Non-anonymized keeps the (currency-scrubbed) name.
+        self.assertIn('name', response['tournaments'][0])
+
+
 class AdjarabetRecorderTests(unittest.TestCase):
     def _state(self, gi, board, stacks, bets, las, pot=0):
         players = []
