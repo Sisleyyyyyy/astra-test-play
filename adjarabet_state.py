@@ -232,10 +232,41 @@ def build_state(live, target_id, table_name=None):
                  'cards': {'cards': [{'card': t, 'open': True} for t in cards]}}
         players.append(entry)
 
-    me_seat = seats[ci] if isinstance(ci, int) and 0 <= ci < len(seats) else None
+    def hero_seat_index():
+        """Resolve the solver's own seat index.
+
+        m.ci (clientIndex) is the authoritative source, but the server omits
+        it or sends the 255 sentinel in broadcast frame variants. Fallback:
+        the personal summary ss.hcm embeds the hero's best-five card indexes
+        (hole cards included), and no opponent's hole card can appear in our
+        own combination — so the seat whose open cards all sit inside that
+        index set is the hero.
+        """
+        if isinstance(ci, int) and 0 <= ci < len(seats) and seats[ci] is not None:
+            return ci, 'm.ci'
+        hcm = ((gs.get('ss') or {}).get('hcm') or '')
+        if isinstance(hcm, str):
+            for token in hcm.split('.'):
+                parts = [p.strip() for p in token.strip().split(';')]
+                if len(parts) >= 2 and all(p.isdigit() for p in parts):
+                    combo = {int(p) for p in parts}
+                    for i, seat in enumerate(seats):
+                        if not seat:
+                            continue
+                        cards = seat.get('d')
+                        if not isinstance(cards, str) or ';' not in cards:
+                            continue
+                        indexes = [int(p) for p in cards.split(';') if p.strip().lstrip('-').isdigit()]
+                        if len(indexes) >= 2 and all(value in combo for value in indexes):
+                            return i, 'ss.hcm'
+                    break
+        return None, None
+
+    hero, hero_source = hero_seat_index()
+    me_seat = seats[hero] if hero is not None else None
     buttons = {}
-    if ai == ci and me_seat is not None:
-        limits = gs.get('f') or {}
+    limits = gs.get('f') or {}
+    if hero is not None and ai == hero and me_seat is not None:
         mn, mx = limits.get('mn'), limits.get('mx')
         my_bet = bet_of(me_seat)
         my_stack = me_seat.get('c') or 0
@@ -258,7 +289,8 @@ def build_state(live, target_id, table_name=None):
         'info': {'tournament': bool(gs.get('tri')), 'max': bbv, 'min': sbv,
                  'gType': {'name': 'Holdem', 'text': 'NL'},
                  'name': table_name},
-        'me': {'index': ci, 'idx': ci, 'buttons': buttons},
+        'me': {'index': hero, 'idx': hero, 'buttons': buttons,
+               '_heroSource': hero_source},
         'players': players,
         'table': {
             'mainPot': (gs.get('d') or {}).get('p') or 0,

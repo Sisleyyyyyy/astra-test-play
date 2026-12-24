@@ -962,6 +962,37 @@ class AdjarabetAdapterTests(unittest.TestCase):
         # Not our turn (ai=3 != ci=1): no actions offered.
         self.assertEqual(poker_api.available_actions(state), [])
 
+    def test_hero_fallback_when_client_index_missing(self):
+        # Broadcast frame variant: no m.ci at all; the personal summary
+        # ss.hcm carries our hole-card indexes instead.
+        live = self.live()
+        gs = live['game']['gameState']
+        del gs['m']['ci']
+        gs['ss'] = {'hc': 'J', 'hcm': 'J.39;42.H.H'}
+        state = adjarabet_state.build_state(live, 'TARGET')
+        self.assertEqual(state['raw']['me']['idx'], 1)
+        self.assertEqual(state['raw']['me']['_heroSource'], 'ss.hcm')
+        me = state['raw']['players'][1]
+        self.assertEqual([c['card'] for c in me['cards']['cards']], ['card-j-4', 'card-q-3'])
+
+    def test_hero_fallback_when_client_index_is_sentinel(self):
+        # 255 is the server's "no client index" sentinel and must not leak.
+        live = self.live()
+        gs = live['game']['gameState']
+        gs['m']['ci'] = 255
+        gs['ss'] = {'hcm': 'J.39;42.H.H'}
+        state = adjarabet_state.build_state(live, 'TARGET')
+        self.assertEqual(state['raw']['me']['idx'], 1)
+        self.assertNotIn('me', state['raw']['players'], None)
+
+    def test_hero_unknown_when_no_summary_and_no_client_index(self):
+        live = self.live()
+        gs = live['game']['gameState']
+        del gs['m']['ci']
+        state = adjarabet_state.build_state(live, 'TARGET')
+        self.assertIsNone(state['raw']['me']['idx'])
+        self.assertEqual(poker_api.available_actions(state), [])
+
     def test_our_turn_builds_buttons_and_bb_conversion(self):
         live = self.live()
         live['game']['gameState']['m']['ai'] = 1     # our turn
